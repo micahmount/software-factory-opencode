@@ -36,7 +36,9 @@ if ! command -v python3 >/dev/null 2>&1; then
   fail "python3 is required"
   exit 1
 fi
-if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+# -I isolates the interpreter: a project checkout must not be able to shadow
+# PyYAML (or anything else) with a local module of the same name.
+if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
   fail "PyYAML is required (python3 -m pip install pyyaml)"
   exit 1
 fi
@@ -66,8 +68,10 @@ fi
 # --- 2. Embedded shell syntax, YAML, JSON, cross-file consistency ----------
 # These need a YAML parser, so they live in one Python pass. The pass also
 # extracts embedded shell blocks to $tmp/extracted for the lint step below and
-# writes $tmp/owners.tsv mapping each block back to its source file.
-PROJECT="$PROJECT" GATE_TMP="$tmp" BASE="$BASE" python3 <<'PY'
+# writes $tmp/owners.tsv mapping each block back to its source file. The pass
+# runs under -I like the probe above, so the project's own files cannot be
+# imported as Python modules no matter where it chdirs.
+PROJECT="$PROJECT" GATE_TMP="$tmp" BASE="$BASE" python3 -I <<'PY'
 import glob
 import json
 import os
@@ -142,9 +146,13 @@ def shell_blocks(doc):
 
 
 base_branch = os.environ.get("BASE", "trunk")
-base_available = subprocess.run(
-    ["git", "rev-parse", "--verify", base_branch], capture_output=True
-).returncode == 0
+try:
+    base_available = subprocess.run(
+        ["git", "rev-parse", "--verify", base_branch], capture_output=True,
+        timeout=60,
+    ).returncode == 0
+except subprocess.TimeoutExpired:
+    base_available = False
 
 # Extract each block and mark whether it differs from the base branch. Lint is
 # enforced per changed block, so a config-only edit to a YAML file does not turn
@@ -160,10 +168,14 @@ for path in yaml_paths:
     blocks = shell_blocks(doc)
     remaining = Counter()
     if base_available:
-        shown = subprocess.run(
-            ["git", "show", f"{base_branch}:{path}"], capture_output=True, text=True
-        )
-        if shown.returncode == 0:
+        try:
+            shown = subprocess.run(
+                ["git", "show", f"{base_branch}:{path}"], capture_output=True,
+                text=True, timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            shown = None
+        if shown is not None and shown.returncode == 0:
             try:
                 remaining = Counter(shell_blocks(yaml.safe_load(shown.stdout) or {}))
             except Exception:
@@ -189,7 +201,12 @@ with open(os.path.join(tmp, "owners.tsv"), "w") as fh:
 def check_embedded_syntax():
     errs = []
     for dest, owner, _ in extracted:
-        result = subprocess.run(["bash", "-n", dest], capture_output=True, text=True)
+        try:
+            result = subprocess.run(["bash", "-n", dest], capture_output=True,
+                                    text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            errs.append(f"{owner} ({os.path.basename(dest)}): timed out after 60s")
+            continue
         if result.returncode:
             line = result.stderr.strip().splitlines()[-1]
             errs.append(f"{owner} ({os.path.basename(dest)}): {line}")
@@ -279,6 +296,33 @@ else
     fail "shellcheck is required (FACTORY_REQUIRE_SHELLCHECK=1) but not installed"
   else
     skip "shellcheck (not installed; set FACTORY_REQUIRE_SHELLCHECK=1 to enforce)"
+  fi
+fi
+
+# --- 4. Project tests ---------------------------------------------------------
+# The command comes from the factory's own config.json, never the project's: a
+# branch must not choose what it is judged by. It runs inside the project with
+# forge credentials removed and a hard timeout. No command configured is a
+# loud SKIP, not a silent pass.
+test_cmd="$(python3 -I -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("test_command") or "")
+except Exception:
+    print("")
+' "$FACTORY_HOME/factory/config.json")"
+if [[ -z "$test_cmd" ]]; then
+  skip "project tests (no test_command in factory/config.json; the gate only checks syntax)"
+else
+  test_out="$tmp/project-tests.log"
+  if (cd "$PROJECT" && env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN \
+        -u GITHUB_ENTERPRISE_TOKEN -u GITLAB_TOKEN -u GLAB_TOKEN -u GITLAB_ACCESS_TOKEN \
+        -u CI_JOB_TOKEN timeout "${FACTORY_TEST_TIMEOUT:-1500}" bash -c "$test_cmd") >"$test_out" 2>&1; then
+    pass "project tests ($test_cmd)"
+  else
+    rc=$?
+    fail "project tests ($test_cmd) exited $rc"
+    tail -n 40 "$test_out" | while IFS= read -r line; do note "$line"; done
   fi
 fi
 

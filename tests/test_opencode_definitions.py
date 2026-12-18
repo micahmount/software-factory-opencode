@@ -1,11 +1,12 @@
 """Tests for the OpenCode agent, command and project configuration port."""
 
 import json
+import re
 import unittest
 
 import yaml
 
-from support import REPO
+from support import REPO, load_script
 
 AGENTS = REPO / ".opencode" / "agents"
 COMMAND = REPO / ".opencode" / "commands" / "factory.md"
@@ -79,6 +80,26 @@ class AgentDefinitionsTests(unittest.TestCase):
             for word in banned:
                 self.assertNotIn(word, text, f"{word} found in {path}")
 
+    def test_shell_agents_cannot_merge_or_push_to_the_base_directly(self):
+        # The sanctioned merge is `factory/bin/forge mr merge` behind the gate;
+        # every agent allowed to run a shell must not be able to bypass it with
+        # a raw forge CLI merge, an ungated forge merge, or a push straight
+        # onto the base branch.
+        shell_agents = ("spec-writer", "builder", "reviewer-code",
+                        "reviewer-security", "reviewer-ux", "reviewer-ui",
+                        "approver")
+        for name in shell_agents:
+            rules = permissions(frontmatter((AGENTS / f"{name}.md").read_text()))
+            self.assertEqual(rules.get(("shell", "gh pr merge *")), "deny", name)
+            self.assertEqual(rules.get(("shell", "glab mr merge *")), "deny", name)
+            self.assertEqual(rules.get(("shell", "gt pr merge *")), "deny", name)
+            self.assertEqual(rules.get(("shell", "git push origin HEAD:main")),
+                             "deny", name)
+            self.assertEqual(rules.get(("shell", "factory/bin/forge mr merge *")),
+                             "deny", name)
+            self.assertEqual(rules.get(("shell", "./factory/bin/forge mr merge *")),
+                             "deny", name)
+
 
 class CommandTests(unittest.TestCase):
     def test_factory_command_uses_the_opencode_subagent_contract(self):
@@ -90,18 +111,18 @@ class CommandTests(unittest.TestCase):
         for phrase in ("subagent", "sessionID", "job session", "job merge",
                        "Job folder:", "quoted data", "base_branch"):
             self.assertIn(phrase, text, phrase)
-        self.assertIn("gh pr merge", text)
+        self.assertIn("factory/bin/forge mr merge", text)
         self.assertIn("/factory run", text)
 
     def test_approver_decision_semantics_match_upstream(self):
         command = COMMAND.read_text()
         approver = (AGENTS / "approver.md").read_text()
-        for phrase in ("job merge <id>", "gh pr merge", "APPROVE", "ESCALATE"):
+        for phrase in ("job merge <id>", "factory/bin/forge mr merge", "APPROVE", "ESCALATE"):
             self.assertIn(phrase, command, phrase)
         self.assertNotIn("job handoff", command)
         self.assertNotIn("human makes the final merge", command)
         self.assertIn("merges the PR with no human looking", approver)
-        self.assertIn("runs `gh pr merge`", approver)
+        self.assertIn("factory/bin/forge mr merge", approver)
         for condition in ("money, access or identity", "deploy, CI or hosting",
                           "database schema", "adds a\n  dependency",
                           "product or business decision"):
@@ -117,6 +138,23 @@ class CommandTests(unittest.TestCase):
         self.assertIn("needs-human", text)
         self.assertIn("WAIT FOR ALL", text)
 
+    def test_agents_never_call_a_forge_cli_directly(self):
+        # Deny rules in the frontmatter legitimately name the commands they
+        # block; the prompt body is where a direct `gh`/`glab`/`gt` call is a breach.
+        pattern = re.compile(r"\b(?:gh|glab|gt)\s")
+        for path in list(AGENTS.glob("*.md")) + [COMMAND]:
+            text = path.read_text()
+            body = text.split("---\n", 2)[2] if text.startswith("---\n") else text
+            self.assertIsNone(pattern.search(body), path)
+
+    def test_prompts_only_quote_declared_forge_subcommands(self):
+        declared = load_script("forge").SUBCOMMANDS
+        calls = re.compile(r"factory/bin/forge ([a-z]+)(?: ([a-z]+))?")
+        for path in list(AGENTS.glob("*.md")) + [COMMAND]:
+            for group, verb in calls.findall(path.read_text()):
+                candidates = {(group,), (group, verb)} if verb else {(group,)}
+                self.assertTrue(candidates & declared, f"{path}: forge {group} {verb or ''}".strip())
+
 
 class ProjectConfigTests(unittest.TestCase):
     def test_opencode_config_is_v2_and_scopes_the_factory(self):
@@ -127,10 +165,24 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(config["model"], "anthropic/claude-sonnet-5-5")
         self.assertTrue(any(rule["action"] == "subagent" for rule in config["permissions"]))
 
+    def test_opencode_config_denies_direct_merge_and_base_push(self):
+        config = json.loads(CONFIG.read_text())
+        rules = {(rule["action"], rule.get("resource")): rule["effect"]
+                 for rule in config["permissions"]}
+        # The sanctioned merge asks; the raw CLI merge and a push onto the base
+        # branch are denied outright, so only the gate-backed path can merge.
+        self.assertEqual(rules.get(("shell", "factory/bin/forge mr merge *")), "ask")
+        self.assertEqual(rules.get(("shell", "./factory/bin/forge mr merge *")), "ask")
+        self.assertEqual(rules.get(("shell", "gh pr merge *")), "deny")
+        self.assertEqual(rules.get(("shell", "glab mr merge *")), "deny")
+        self.assertEqual(rules.get(("shell", "gt pr merge *")), "deny")
+        self.assertEqual(rules.get(("shell", "git push origin HEAD:main")), "deny")
+
     def test_job_state_machine_has_no_handoff_command(self):
         job = (REPO / "factory" / "bin" / "job").read_text()
         self.assertIn("def cmd_merge(job):", job)
-        self.assertIn('"pr", "merge", str(job["pr"]), f"--{CONFIG[\'merge_method\']}"', job)
+        self.assertIn('forge("mr", "merge", str(job["pr"]), "--sha", head)', job)
+        self.assertNotIn("isDraft", job)
         self.assertNotIn("cmd_handoff", job)
         self.assertNotIn("job handoff", job)
         self.assertNotIn("alias for handoff", job)

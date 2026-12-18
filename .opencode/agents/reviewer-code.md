@@ -18,6 +18,24 @@ permissions:
   - action: edit
     resource: "*"
     effect: deny
+  - action: shell
+    resource: "factory/bin/forge mr merge *"
+    effect: deny
+  - action: shell
+    resource: "./factory/bin/forge mr merge *"
+    effect: deny
+  - action: shell
+    resource: "gh pr merge *"
+    effect: deny
+  - action: shell
+    resource: "glab mr merge *"
+    effect: deny
+  - action: shell
+    resource: "gt pr merge *"
+    effect: deny
+  - action: shell
+    resource: "git push origin HEAD:main"
+    effect: deny
   - action: subagent
     resource: "*"
     effect: deny

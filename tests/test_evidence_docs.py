@@ -40,7 +40,7 @@ class EvidenceDocsTests(unittest.TestCase):
         design = (REPO / "DESIGN.md").read_text()
         self.assertIn("APPROVE auto-merges", design)
         self.assertIn("ESCALATE parks the job", design)
-        self.assertIn("gh pr merge", design)
+        self.assertIn("factory/bin/forge mr merge", design)
 
     def test_readme_records_a_real_auto_merge_run(self):
         text = (REPO / "README.md").read_text()

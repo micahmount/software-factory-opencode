@@ -36,16 +36,32 @@ gate ─FAIL────────────┤  static checks run before an
         ▼ PASS        │
 reviewers ─CHANGES────┘  code, + ux/ui for UI changes, + security
         ▼ all PASS
-approver ── APPROVE → sync, re-run gate, gh pr merge
+approver ── APPROVE → sync, re-run gate, factory/bin/forge mr merge
          └─ ESCALATE → PR ready for a human, issue labeled needs-human
 ```
 
 `APPROVE` runs `factory/bin/job merge`: it syncs with the base branch, re-runs
-the gate, pushes, calls `gh pr merge`, and cleans up the branch. `ESCALATE` is
-reserved for the approver's enumerated conditions — failed criteria or changes
-in money/access/identity, deploy/CI/hosting, schemas/production data/dependencies,
-or product/business decisions. The load-bearing rule: **no reviewer runs on a
-failing build, and only the approver's `APPROVE` triggers a merge.**
+the gate, pushes, calls `factory/bin/forge mr merge --sha <HEAD>`, and cleans up the
+branch. The forge itself (`gh pr merge --match-head-commit`, `glab mr merge --sha`, `gt pr merge --match-head-commit`)
+refuses the merge if anything was pushed to the PR after that gated commit.
+`ESCALATE` is reserved for the approver's enumerated conditions — failed criteria
+or changes in money/access/identity, deploy/CI/hosting, schemas/production
+data/dependencies, or product/business decisions. The load-bearing rule: **no
+reviewer runs on a failing build, and only the approver's `APPROVE` triggers a
+merge.**
+
+## GitHub, GitLab or Gitea
+
+A project has exactly one forge, recorded as `"forge": "github"`,
+`"forge": "gitlab"` or `"forge": "gitea"` in `factory/config.json`.
+`factory/install` detects it from the `origin` remote (github.com, gitlab.com,
+a host containing `gitea`) and accepts `--forge github|gitlab|gitea` for a
+self-hosted forge whose hostname does not say so. Authentication stays with the
+CLI: `gh auth login`, `glab auth login` (`glab auth login --hostname
+gitlab.example.com`) or `gt auth login` (`gt auth login --host
+https://gitea.example.com`). Gitea uses `gt`, the official Gitea CLI.
+Every factory script and agent talks to the forge through `factory/bin/forge`;
+none of them calls `gh`, `glab` or `gt` directly.
 
 ## What is in this repository
 
@@ -56,14 +72,14 @@ failing build, and only the approver's `APPROVE` triggers a merge.**
 | `opencode.json` | V2 config: default model, worktree directory, permissions |
 | `.opencode/agents/` | Eight subagents: intake, spec, builder, four review lenses, approver |
 | `.opencode/commands/factory.md` | The single orchestrator prompt for `/factory` |
-| `factory/bin/job` | Job state machine and GitHub side effects; the only writer of `job.json` |
+| `factory/bin/job` | Job state machine and forge side effects; the only writer of `job.json` |
 | `factory/bin/gate` | Runs the main checkout's checks against a job worktree |
 | `factory/bin/route` | Maps risk and surfaces to reviewers and model IDs |
 | `factory/config.json` | Concurrency, rounds, labels, routing and prices |
 | `factory/checks.sh` | Deterministic static gate |
 | `factory/dashboard.html` | Local job dashboard |
 | `factory/install` | Drops the factory into another project |
-| `factory/labels` | Creates the three GitHub labels the factory uses |
+| `factory/labels` | Creates the three labels the factory uses on the project's forge |
 | `factory/README.md` | Gate checks, dependencies and usage |
 | `LICENSE`, `NOTICE` | GPLv3 license text and upstream attribution |
 
@@ -81,6 +97,20 @@ The installer copies `factory/`, `.opencode/agents/` and
 writing the factory settings to `.opencode/opencode.json` instead. Runtime state
 (`factory/jobs/`, `.worktrees/`) is never copied. Use `--force` to replace an
 existing installation. Run `/factory run` in the project to drain its queue.
+
+**Project tests.** Set `test_command` in `factory/config.json` (for example
+`"pytest -q"`) and the gate runs it inside the job's worktree. A failing command
+fails the gate; an empty one prints `SKIP  project tests`, so a green gate then
+only means the syntax checks passed. The command is read from the factory's own
+config, never the branch's, and it runs without forge tokens (`GH_TOKEN`,
+`GITLAB_TOKEN`, …) and with a timeout (`FACTORY_TEST_TIMEOUT`, 1500 s by default).
+It is not a sandbox: the tests still have network and filesystem access.
+
+Then enable **branch protection** on the base branch: require pull requests,
+disallow direct pushes, and make the static gate a required status check. That
+is the server-side backstop for the permission rules — even a misbehaving agent
+can never push to the base branch, and the only way to `main` is a reviewed PR
+the approver merges through `factory/bin/forge mr merge`.
 
 ## Status
 

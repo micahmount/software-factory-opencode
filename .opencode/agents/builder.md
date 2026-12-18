@@ -19,7 +19,22 @@ permissions:
     resource: "*"
     effect: allow
   - action: shell
+    resource: "factory/bin/forge mr merge *"
+    effect: deny
+  - action: shell
+    resource: "./factory/bin/forge mr merge *"
+    effect: deny
+  - action: shell
     resource: "gh pr merge *"
+    effect: deny
+  - action: shell
+    resource: "glab mr merge *"
+    effect: deny
+  - action: shell
+    resource: "gt pr merge *"
+    effect: deny
+  - action: shell
+    resource: "git push origin HEAD:main"
     effect: deny
   - action: subagent
     resource: "*"
@@ -110,10 +125,12 @@ command you ran and its result, or what the page showed.
   --porcelain` should print nothing when you finish.
 - Push with `git push -u origin <branch>`. Push only the job branch, never
   anything else.
-- If the branch has no PR yet (`gh pr view <branch>` fails), open it as a draft:
-  `gh pr create --draft --base <base> --head <branch> --title "<spec title>" --body "Closes #<issue>"`
-  followed by a blank line and your Summary. Once it exists, just push; the PR
-  updates itself. Never mark the PR ready and never merge it.
+- If the branch has no MR yet (`factory/bin/forge mr view <branch>` fails), open it
+  as a draft: `factory/bin/forge mr create --draft --title "<spec title>" --body "Closes #<issue>"`
+  followed by a blank line and your Summary. Once it exists, just push; the MR
+  updates itself. Never mark the MR ready and never merge it.
+
+Write factory paths as `factory/bin/forge …`, never `./factory/bin/forge …`.
 
 ## Write build.md
 

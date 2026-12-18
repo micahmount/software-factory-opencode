@@ -12,10 +12,12 @@ REPO = Path(__file__).resolve().parents[1]
 BIN = REPO / "factory" / "bin"
 
 EXPECTED_CONFIG = {
+    "forge": "github",
     "concurrency": 1,
     "max_rounds": 3,
     "base_branch": "main",
     "merge_method": "squash",
+    "test_command": "",
     "labels": {
         "queue": "factory",
         "needs_info": "factory:needs-info",
@@ -33,7 +35,13 @@ EXPECTED_CONFIG = {
         },
         "security": {"security": "anthropic/claude-opus-5-5"},
     },
-    "protected_paths": ["factory/checks.sh", "factory/config.json"],
+    "protected_paths": [
+        "factory/bin/*",
+        "factory/checks.sh",
+        "factory/config.json",
+        ".opencode/*",
+        "opencode.json",
+    ],
     "ports": {"base": 5100, "step": 10},
     "prices_usd_per_mtok": {
         "claude-fable-5-2": {

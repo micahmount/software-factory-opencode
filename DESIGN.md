@@ -44,13 +44,13 @@ gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing
         ▼ PASS       │
 reviewers ─CHANGES───┘  code, + ux & ui on UI changes, + security
         ▼ all PASS
-approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
+approver (opus) ── APPROVE  → sync with main, gate again, factory/bin/forge mr merge
                 └─ ESCALATE → PR ready for a human, issue labeled factory:needs-human
 ```
 
 The load-bearing insight: **the deterministic stages are plain Python + `git` +
-`gh`**, and only the *agents* and the *orchestrator prompt* are LLM/harness
-specific.
+`forge` — the one file that knows whether `gh`, `glab` or `gt` runs underneath**, and
+only the *agents* and the *orchestrator prompt* are LLM/harness specific.
 
 | Piece | File | Harness-specific? |
 |---|---|---|
@@ -223,8 +223,8 @@ meaningful.
    merged PR, and every stage decision is recorded on disk.
 4. **Phase 3 — scope the remit.** Decided: follow upstream. The approver is a
    judgment gate: `APPROVE` calls `job merge`, which re-syncs, re-runs the gate
-   and calls `gh pr merge`. `ESCALATE` parks the job for a human only for the
-   approver's enumerated high-risk or failed-criteria conditions.
+   and calls `factory/bin/forge mr merge`. `ESCALATE` parks the job for a human
+   only for the approver's enumerated high-risk or failed-criteria conditions.
 
 ## 10. Risks and open questions
 

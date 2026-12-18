@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Talk to the project's forge through one neutral vocabulary.
+
+Usage:
+  forge whoami                                the authenticated user's login
+  forge issue view <n>                       one issue as normalized JSON
+  forge issue list [--label L] [--state S]  issues as a JSON array
+  forge issue comment <n> --body TEXT       comment on an issue
+  forge issue create --title T --body B [--label L]...  new issue: {"number","url"}
+  forge issue label <n> [--add L[,L]] [--remove L[,L]]
+  forge mr view <n|branch>                  one merge request as normalized JSON
+  forge mr list [--head B] [--state S]     merge requests: [{"number","url"}, ...]
+  forge mr create [--draft] --title T --body B [--base B] [--label L]...
+  forge mr ready <n>
+  forge mr comment <n> --body TEXT
+  forge mr merge <n> [--method squash|merge|rebase] [--sha <commit>]
+  forge mr close <n>
+  forge label create --name N --color C --description D [--repo R]
+
+The forge comes from factory/config.json ("forge": "github", "gitlab" or
+"gitea", default github); every backend normalizes to one schema. Exit codes: 0
+success, 1 the backend failed, 2 setup or usage error. FACTORY_DEBUG=1
+echoes the delegated command on stderr.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+FACTORY = Path(__file__).resolve().parent.parent
+SUBCOMMANDS = frozenset({
+    ("whoami",),
+    ("issue", "view"), ("issue", "list"), ("issue", "comment"),
+    ("issue", "create"), ("issue", "label"),
+    ("mr", "view"), ("mr", "list"), ("mr", "create"), ("mr", "ready"),
+    ("mr", "comment"), ("mr", "merge"), ("mr", "close"),
+    ("label", "create"),
+})
+FORGES = ("github", "gitlab", "gitea")
+MERGE_METHODS = ("squash", "merge", "rebase")
+DEBUG = bool(os.environ.get("FACTORY_DEBUG"))
+# A forge CLI call is network-bound; none may hang the factory forever.
+TIMEOUT = 120
+
+ISSUE_FIELDS = "number,title,body,author,state,url,labels,updatedAt"
+ISSUE_VIEW_FIELDS = "number,title,body,author,state,url,labels,comments,updatedAt"
+MR_FIELDS = "number,title,body,author,state,isDraft,url,labels"
+GITEA_ISSUE_FIELDS = "number,title,body,author,state,url,labels,updated_at"
+GITEA_MR_FIELDS = "number,title,body,author,state,draft,url,labels"
+
+_config = None
+
+
+def fail(msg, code=1):
+    print(f"forge: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def config():
+    """factory/config.json, read once per process and cached."""
+    global _config
+    if _config is None:
+        path = FACTORY / "config.json"
+        try:
+            text = path.read_text()
+        except OSError as e:
+            fail(f"cannot read {path}: {e.strerror}", 2)
+        try:
+            _config = json.loads(text)
+        except ValueError as e:
+            fail(f"{path} is not valid JSON: {e}", 2)
+    return _config
+
+
+def forge_name():
+    value = config().get("forge", "github")
+    if value not in FORGES:
+        fail(f'unknown forge "{value}" in factory/config.json (expected github, gitlab or gitea)', 2)
+    return value
+
+
+def first_line(text):
+    """The first non-empty line of text, stripped; "" when there is none."""
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def delegate(*args):
+    """Run the forge CLI; its stdout is the result, its failure is ours."""
+    if DEBUG:
+        print(f"forge: {' '.join(args)}", file=sys.stderr)
+    try:
+        res = subprocess.run(list(args), capture_output=True, text=True, timeout=TIMEOUT)
+    except FileNotFoundError:
+        fail(f"{args[0]} is not installed; see factory/README.md", 2)
+    except subprocess.TimeoutExpired:
+        fail(f"{args[0]} timed out after {TIMEOUT}s", 1)
+    if res.returncode:
+        fail(first_line(res.stderr or res.stdout) or f"{args[0]} failed", 1)
+    return res.stdout
+
+
+def gt(*args):
+    """Run gt without ever letting it prompt."""
+    return delegate("gt", *args, "--no-input")
+
+
+def emit(obj):
+    json.dump(obj, sys.stdout)
+    print()
+
+
+def split_labels(values):
+    """Flatten comma-separated label arguments, dropping empties."""
+    labels = []
+    for value in values or []:
+        for label in value.split(","):
+            label = label.strip()
+            if label:
+                labels.append(label)
+    return labels
+
+
+def parse_pages(text):
+    decoder, items, index = json.JSONDecoder(), [], 0
+    text = text.strip()
+    while index < len(text):
+        obj, index = decoder.raw_decode(text, index)
+        items.extend(obj if isinstance(obj, list) else [obj])
+        while index < len(text) and text[index].isspace():
+            index += 1
+    return items
+
+
+def parse_url(text):
+    """{"number", "url"} from the web URL a create command prints."""
+    url = ""
+    for line in text.splitlines():
+        if line.strip():
+            url = line.strip()
+    tail = url.rstrip("/").rsplit("/", 1)[-1]
+    if not tail.isdigit():
+        fail(f"cannot read a number from the printed URL: {url!r}", 1)
+    return {"number": int(tail), "url": url}
+
+
+def state_of(value):
+    return {"OPENED": "OPEN"}.get(str(value).upper(), str(value).upper())
+
+
+def is_draft_title(title):
+    """Gitea (and GitLab) mark a draft by a title prefix."""
+    return title.lower().startswith(("wip:", "[wip]"))
+
+
+def author_of(raw):
+    """The author's login, whichever spelling the forge used."""
+    author = raw.get("author") or {}
+    if isinstance(author, str):
+        return author
+    return author.get("login") or author.get("username") or ""
+
+
+def label_names(labels):
+    """GitLab may return label names or objects with a name; both give names."""
+    return [label if isinstance(label, str) else label["name"]
+            for label in labels or []]
+
+
+def normalize_issue(raw):
+    """The one schema both forges normalize into; GitHub and GitLab spellings."""
+    return {
+        "number": int(raw.get("number", raw.get("iid"))),
+        "title": raw.get("title", ""),
+        "body": raw.get("body") or raw.get("description") or "",
+        "author": author_of(raw),
+        "state": state_of(raw.get("state", "")),
+        "url": raw.get("url") or raw.get("web_url") or "",
+        "labels": label_names(raw.get("labels")),
+        "updatedAt": raw.get("updatedAt") or raw.get("updated_at") or "",
+        "comments": [
+            {"author": author_of(c),
+             "body": c.get("body") or "",
+             "createdAt": c.get("createdAt") or c.get("created_at") or ""}
+            for c in raw.get("comments") or []
+        ],
+    }
+
+
+def normalize_mr(raw):
+    """The normalized schema plus draft, which only merge requests carry."""
+    title = raw.get("title", "")
+    return {
+        "number": int(raw.get("number", raw.get("iid"))),
+        "title": title,
+        "body": raw.get("body") or raw.get("description") or "",
+        "author": author_of(raw),
+        "state": state_of(raw.get("state", "")),
+        "url": raw.get("url") or raw.get("web_url") or "",
+        "labels": label_names(raw.get("labels")),
+        "draft": bool(raw.get("isDraft") or raw.get("work_in_progress")
+                      or raw.get("draft")
+                      or title.startswith("Draft:")
+                      or is_draft_title(title)),
+    }
+
+
+def fetch_issue(number):
+    if forge_name() == "gitea":
+        # gt's JSON "comments" is a count, so the text comes from a second call.
+        raw = json.loads(gt("issue", "view", str(number), "--json",
+                            GITEA_ISSUE_FIELDS))
+        raw["comments"] = json.loads(gt("issue", "comment", "list",
+                                        str(number), "--json",
+                                        "author,body,created_at",
+                                        "--limit", "1000"))
+        return raw
+    if forge_name() == "gitlab":
+        raw = json.loads(delegate("glab", "issue", "view", str(number),
+                                  "--output", "json"))
+        # The notes API defaults to newest-first; job logic assumes the
+        # chronological order it gets from sort=asc.
+        notes = parse_pages(delegate("glab", "api",
+                                     f"projects/:fullpath/issues/{number}/notes?sort=asc",
+                                     "--paginate"))
+        raw["comments"] = [note for note in notes
+                           if note and not note.get("system")]
+        return raw
+    return json.loads(delegate("gh", "issue", "view", str(number),
+                               "--json", ISSUE_VIEW_FIELDS))
+
+
+def fetch_mr(ref):
+    if forge_name() == "gitea":
+        return json.loads(gt("pr", "view", str(ref), "--json", GITEA_MR_FIELDS))
+    if forge_name() == "gitlab":
+        return json.loads(delegate("glab", "mr", "view", str(ref),
+                                   "--output", "json"))
+    return json.loads(delegate("gh", "pr", "view", str(ref), "--json",
+                               MR_FIELDS))
+
+
+# ---- Commands ----------------------------------------------------------------
+
+
+def cmd_whoami():
+    # glab only grew --jq in some versions (and gh's --jq is a dependency we
+    # need not take), so both backends return the raw user JSON and forge
+    # parses it here.
+    if forge_name() == "gitlab":
+        key, out = "username", delegate("glab", "api", "user")
+    elif forge_name() == "gitea":
+        key, out = "login", gt("api", "user")
+    else:
+        key, out = "login", delegate("gh", "api", "user")
+    try:
+        print((json.loads(out).get(key) or "").strip())
+    except ValueError:
+        fail(f"cannot read {key!r} from the user JSON: {out!r}", 1)
+
+
+def cmd_issue_view(number):
+    emit(normalize_issue(fetch_issue(number)))
+
+
+def cmd_issue_list(label, state):
+    if forge_name() == "gitea":
+        args = ["issue", "list"]
+        if label:
+            args += ["--label", label]
+        args += ["--state", state, "--limit", "200", "--json",
+                 GITEA_ISSUE_FIELDS]
+        emit([normalize_issue(row) for row in json.loads(gt(*args))])
+        return
+    if forge_name() == "gitlab":
+        args = ["glab", "issue", "list"]
+        if label:
+            args += ["--label", label]
+        if state == "closed":
+            args += ["--closed"]
+        elif state == "all":
+            args += ["--all"]
+        rows, page = [], 1
+        while len(rows) < 200:
+            items = parse_pages(delegate(*args, "--per-page", "100",
+                                         "--page", str(page), "--output",
+                                         "json"))
+            rows += items
+            if len(items) < 100:
+                break
+            page += 1
+        emit([normalize_issue(row) for row in rows])
+        return
+    args = ["gh", "issue", "list"]
+    if label:
+        args += ["--label", label]
+    args += ["--state", state, "--limit", "200", "--json", ISSUE_FIELDS]
+    emit([normalize_issue(row) for row in json.loads(delegate(*args))])
+
+
+def cmd_issue_comment(number, body):
+    if forge_name() == "gitea":
+        gt("issue", "comment", str(number), "--body", body)
+        return
+    if forge_name() == "gitlab":
+        delegate("glab", "issue", "note", str(number), "--message", body)
+        return
+    delegate("gh", "issue", "comment", str(number), "--body", body)
+
+
+def cmd_issue_create(title, body, labels):
+    if forge_name() == "gitea":
+        args = ["issue", "create", "--title", title, "--body", body]
+        for label in split_labels(labels):
+            args += ["--label", label]
+        emit(json.loads(gt(*args, "--json", "number,url")))
+        return
+    if forge_name() == "gitlab":
+        args = ["glab", "api", "projects/:fullpath/issues", "-X", "POST",
+                "-f", f"title={title}", "-f", f"description={body}"]
+        joined = ",".join(split_labels(labels))
+        if joined:
+            args += ["-f", f"labels={joined}"]
+        raw = json.loads(delegate(*args))
+        emit({"number": raw["iid"], "url": raw["web_url"]})
+        return
+    args = ["gh", "issue", "create", "--title", title, "--body", body]
+    for label in split_labels(labels):
+        args += ["--label", label]
+    emit(parse_url(delegate(*args)))
+
+
+def cmd_issue_label(number, add, remove):
+    if not add and not remove:
+        fail("issue label needs --add or --remove", 2)
+    if forge_name() == "gitea":
+        args = ["issue", "edit", str(number)]
+        for label in split_labels([add] if add else []):
+            args += ["--add-label", label]
+        for label in split_labels([remove] if remove else []):
+            args += ["--remove-label", label]
+        gt(*args)
+        return
+    if forge_name() == "gitlab":
+        args = ["glab", "issue", "update", str(number)]
+        for label in split_labels([add] if add else []):
+            args += ["--label", label]
+        for label in split_labels([remove] if remove else []):
+            args += ["--unlabel", label]
+        delegate(*args)
+        return
+    args = ["gh", "issue", "edit", str(number)]
+    for label in split_labels([add] if add else []):
+        args += ["--add-label", label]
+    for label in split_labels([remove] if remove else []):
+        args += ["--remove-label", label]
+    delegate(*args)
+
+
+def cmd_mr_view(ref):
+    emit(normalize_mr(fetch_mr(ref)))
+
+
+def cmd_mr_list(head, state):
+    if forge_name() == "gitea":
+        args = ["pr", "list"]
+        if head:
+            args += ["--head", head]
+        args += ["--state", state, "--json", "number,url"]
+        emit(json.loads(gt(*args)))
+        return
+    if forge_name() == "gitlab":
+        args = ["glab", "mr", "list"]
+        if head:
+            args += ["--source-branch", head]
+        if state == "closed":
+            args += ["--closed"]
+        elif state == "merged":
+            args += ["--merged"]
+        elif state == "all":
+            args += ["--all"]
+        args += ["--output", "json"]
+        rows = parse_pages(delegate(*args))
+        emit([{"number": r["iid"], "url": r["web_url"]} for r in rows])
+        return
+    args = ["gh", "pr", "list"]
+    if head:
+        args += ["--head", head]
+    args += ["--state", state, "--json", "number,url"]
+    emit(json.loads(delegate(*args)))
+
+
+def cmd_mr_create(draft, title, body, base, labels):
+    if forge_name() == "gitea":
+        args = ["pr", "create"]
+        if draft:
+            args += ["--draft"]
+        args += ["--title", title, "--body", body, "--base", base]
+        for label in split_labels(labels):
+            args += ["--label", label]
+        emit(json.loads(gt(*args, "--json", "number,url")))
+        return
+    if forge_name() == "gitlab":
+        args = ["glab", "mr", "create"]
+        if draft:
+            args += ["--draft"]
+        args += ["--title", title, "--description", body,
+                 "--target-branch", base]
+        for label in split_labels(labels):
+            args += ["--label", label]
+        args += ["--yes", "--push=false"]
+        delegate(*args)
+        # glab mr create has no documented JSON output, and mr view accepts
+        # a branch, so read the new MR back by the branch it came from.
+        branch = delegate("git", "rev-parse", "--abbrev-ref", "HEAD").strip()
+        mr = normalize_mr(fetch_mr(branch))
+        emit({"number": mr["number"], "url": mr["url"]})
+        return
+    args = ["gh", "pr", "create"]
+    if draft:
+        args += ["--draft"]
+    args += ["--title", title, "--body", body, "--base", base]
+    for label in split_labels(labels):
+        args += ["--label", label]
+    emit(parse_url(delegate(*args)))
+
+
+def strip_draft_prefix(title):
+    return re.sub(r"^(?:\[wip\]|wip:)\s*", "", title, flags=re.I)
+
+
+def cmd_mr_ready(number):
+    if forge_name() == "gitea":
+        # Gitea 1.16 marks a draft only by its title and leaves gt's draft
+        # field false, so strip the prefix ourselves; pr ready flips a
+        # native draft and is a no-op otherwise.
+        title = normalize_mr(fetch_mr(number))["title"]
+        if is_draft_title(title):
+            gt("pr", "edit", str(number), "--title", strip_draft_prefix(title))
+        else:
+            gt("pr", "ready", str(number))
+        return
+    if forge_name() == "gitlab":
+        delegate("glab", "mr", "update", str(number), "--ready", "--yes")
+        return
+    delegate("gh", "pr", "ready", str(number))
+
+
+def cmd_mr_comment(number, body):
+    if forge_name() == "gitea":
+        gt("pr", "comment", str(number), "--body", body)
+        return
+    if forge_name() == "gitlab":
+        delegate("glab", "mr", "note", "create", str(number), "--message",
+                 body, "--resolvable=false")
+        return
+    delegate("gh", "pr", "comment", str(number), "--body", body)
+
+
+def commit_id(value):
+    """A full or abbreviated hex commit id: never a flag or free text."""
+    if not re.fullmatch(r"[0-9a-fA-F]{7,64}", value):
+        raise argparse.ArgumentTypeError(f"not a commit id: {value!r}")
+    return value
+
+
+def merge(number, method, sha=None):
+    """The backend-specific half of mr merge. With sha, the forge itself
+    refuses the merge if the head moved since that commit was reviewed."""
+    if forge_name() == "gitea":
+        args = ["pr", "merge", str(number), f"--{method}"]
+        if sha:
+            args += ["--match-head-commit", sha]
+        # --yes only skips gt's confirmation: the merge was already gated.
+        gt(*args, "--yes")
+        return
+    if forge_name() == "gitlab":
+        args = ["glab", "mr", "merge", str(number)]
+        if method == "squash":
+            args += ["--squash"]
+        elif method == "rebase":
+            args += ["--rebase"]
+        if sha:
+            args += ["--sha", sha]
+        args += ["--auto-merge=false", "--yes"]
+        delegate(*args)
+        return
+    args = ["gh", "pr", "merge", str(number), f"--{method}"]
+    if sha:
+        args += ["--match-head-commit", sha]
+    delegate(*args)
+
+
+def cmd_mr_merge(number, method, sha=None):
+    # argparse validates CLI values against choices but not the config-derived
+    # default, so an unknown merge_method in config.json must fail here,
+    # before any backend call: exit 2, never a fallback merge.
+    if method not in MERGE_METHODS:
+        fail(f'unknown merge_method "{method}" in factory/config.json'
+             f" (expected {', '.join(MERGE_METHODS)})", 2)
+    merge(number, method, sha)            # backend specific
+    raw = fetch_mr(number)
+    state = normalize_mr(raw)["state"]
+    if state != "MERGED":
+        hint = raw.get("detailed_merge_status") or raw.get("merge_status")
+        fail(f"MR #{number} is still {state} after the merge"
+             + (f" ({hint})" if hint else ""))
+    emit({"number": int(number), "state": state})
+
+
+def cmd_mr_close(number):
+    if forge_name() == "gitea":
+        gt("pr", "close", str(number))
+        return
+    if forge_name() == "gitlab":
+        delegate("glab", "mr", "close", str(number))
+        return
+    delegate("gh", "pr", "close", str(number))
+
+
+def cmd_label_create(name, color, description, repo):
+    if forge_name() == "gitea":
+        args = ["label", "create", name, "--force", "--color",
+                color.lstrip("#"), "--description", description]
+        if repo:
+            args += ["--repo", repo]
+        gt(*args)
+        return
+    if forge_name() == "gitlab":
+        # glab label create fails on an existing label, so list first and
+        # create only what is missing; --repo on both calls keeps the
+        # existence check on the same project as the create.
+        args = ["glab", "label", "list", "--output", "json", "-P", "100"]
+        if repo:
+            args += ["--repo", repo]
+        if name in label_names(parse_pages(delegate(*args))):
+            return
+        # GitLab rejects a bare hex colour; it needs the leading "#".
+        args = ["glab", "label", "create", "--name", name,
+                "--color", "#" + color.lstrip("#"), "--description", description]
+        if repo:
+            args += ["--repo", repo]
+        delegate(*args)
+        return
+    args = ["gh", "label", "create", name, "--force", "--color", color,
+            "--description", description]
+    if repo:
+        args += ["--repo", repo]
+    delegate(*args)
+
+
+# ---- Entry point --------------------------------------------------------------
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="forge",
+        description="Talk to the project's forge through one neutral vocabulary.")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    sub.add_parser("whoami", help="print the login of the authenticated user")
+
+    issue = sub.add_parser("issue", help="issue commands")
+    issue_sub = issue.add_subparsers(dest="subcommand", required=True,
+                                     metavar="SUBCOMMAND")
+    p = issue_sub.add_parser("view", help="print one issue as normalized JSON")
+    p.add_argument("number")
+    p = issue_sub.add_parser("list", help="print issues as a JSON array")
+    p.add_argument("--label", help="only issues carrying this label")
+    p.add_argument("--state", default="open", choices=["open", "closed", "all"])
+    p = issue_sub.add_parser("comment", help="comment on an issue")
+    p.add_argument("number")
+    p.add_argument("--body", required=True)
+    p = issue_sub.add_parser("create",
+                             help='create an issue; print {"number", "url"}')
+    p.add_argument("--title", required=True)
+    p.add_argument("--body", required=True)
+    p.add_argument("--label", action="append",
+                   help="repeatable; comma-separated lists are split")
+    p = issue_sub.add_parser("label", help="add or remove labels on an issue")
+    p.add_argument("number")
+    p.add_argument("--add", help="comma-separated labels to add")
+    p.add_argument("--remove", help="comma-separated labels to remove")
+
+    mr = sub.add_parser("mr", help="merge request commands")
+    mr_sub = mr.add_subparsers(dest="subcommand", required=True,
+                               metavar="SUBCOMMAND")
+    p = mr_sub.add_parser("view", help="print one merge request as normalized JSON")
+    p.add_argument("ref", metavar="N_OR_BRANCH")
+    p = mr_sub.add_parser("list", help="print merge requests as a JSON array")
+    p.add_argument("--head", help="only merge requests from this branch")
+    p.add_argument("--state", default="open",
+                   choices=["open", "closed", "merged", "all"])
+    p = mr_sub.add_parser("create",
+                          help="create from the current branch; print {\"number\", \"url\"}")
+    p.add_argument("--draft", action="store_true")
+    p.add_argument("--title", required=True)
+    p.add_argument("--body", required=True)
+    p.add_argument("--base", default=config().get("base_branch", "main"))
+    p.add_argument("--label", action="append")
+    p = mr_sub.add_parser("ready", help="mark a draft merge request ready")
+    p.add_argument("number")
+    p = mr_sub.add_parser("comment", help="comment on a merge request")
+    p.add_argument("number")
+    p.add_argument("--body", required=True)
+    p = mr_sub.add_parser("merge", help="merge a merge request, then re-read its state")
+    p.add_argument("number")
+    p.add_argument("--method", default=config().get("merge_method", "squash"),
+                   choices=MERGE_METHODS)
+    p.add_argument("--sha", type=commit_id,
+                   help="merge only if the head is still this commit")
+    p = mr_sub.add_parser("close", help="close a merge request")
+    p.add_argument("number")
+
+    label = sub.add_parser("label", help="label commands")
+    label_sub = label.add_subparsers(dest="subcommand", required=True,
+                                     metavar="SUBCOMMAND")
+    p = label_sub.add_parser("create", help="ensure a label exists")
+    p.add_argument("--name", required=True)
+    p.add_argument("--color", required=True)
+    p.add_argument("--description", required=True)
+    p.add_argument("--repo", help="owner/repo, scoped to one project")
+
+    args = parser.parse_args(argv)
+    if args.command == "whoami":
+        cmd_whoami()
+    elif args.command == "issue":
+        if args.subcommand == "view":
+            cmd_issue_view(args.number)
+        elif args.subcommand == "list":
+            cmd_issue_list(args.label, args.state)
+        elif args.subcommand == "comment":
+            cmd_issue_comment(args.number, args.body)
+        elif args.subcommand == "create":
+            cmd_issue_create(args.title, args.body, args.label)
+        elif args.subcommand == "label":
+            cmd_issue_label(args.number, args.add, args.remove)
+    elif args.command == "mr":
+        if args.subcommand == "view":
+            cmd_mr_view(args.ref)
+        elif args.subcommand == "list":
+            cmd_mr_list(args.head, args.state)
+        elif args.subcommand == "create":
+            cmd_mr_create(args.draft, args.title, args.body, args.base, args.label)
+        elif args.subcommand == "ready":
+            cmd_mr_ready(args.number)
+        elif args.subcommand == "comment":
+            cmd_mr_comment(args.number, args.body)
+        elif args.subcommand == "merge":
+            cmd_mr_merge(args.number, args.method, args.sha)
+        elif args.subcommand == "close":
+            cmd_mr_close(args.number)
+    elif args.command == "label":
+        cmd_label_create(args.name, args.color, args.description, args.repo)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

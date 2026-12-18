@@ -7,8 +7,9 @@ Usage:
 
 The gate runs the main checkout's factory/checks.sh inside the job's worktree,
 so a branch can't change the checks it is judged by. It also fails when the
-branch modifies or deletes a file matching config.json `protected_paths`
-(fnmatch patterns, where `*` also matches `/`). Adding new files is fine.
+branch adds, modifies, renames or deletes any file matching config.json
+`protected_paths` (fnmatch patterns, where `*` also matches `/`) — a branch may
+not smuggle new factory machinery past the gate either.
 """
 
 import fnmatch
@@ -25,6 +26,9 @@ CONFIG = json.loads((FACTORY / "config.json").read_text())
 BASE = os.environ.get("FACTORY_BASE", CONFIG["base_branch"])
 CHECKS = FACTORY / "checks.sh"
 TAIL = 80
+# Git calls are local; checks.sh runs the project's own suite and may be slow.
+GIT_TIMEOUT = 120
+CHECKS_TIMEOUT = 1800
 
 
 def die(msg):
@@ -33,23 +37,25 @@ def die(msg):
 
 
 def git(worktree, *args):
-    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
+    try:
+        res = subprocess.run(["git", *args], cwd=worktree, capture_output=True,
+                             text=True, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        die(f"`git {' '.join(args)}` timed out after {GIT_TIMEOUT}s")
     if res.returncode != 0:
         die(f"`git {' '.join(args)}` failed: {res.stderr.strip()}")
     return res.stdout
 
 
 def protected_changes(worktree):
-    """Existing files under protected_paths that the branch modified or deleted."""
+    """Files under protected_paths that the branch added, modified or deleted."""
     diff = git(worktree, "diff", "--name-status", f"origin/{BASE}...HEAD")
     hits = []
     for line in diff.splitlines():
         status, *paths = line.split("\t")
-        if status.startswith("A"):
-            continue
-        old = paths[0]  # for renames and copies, the original path
-        if any(fnmatch.fnmatch(old, pattern) for pattern in CONFIG["protected_paths"]):
-            hits.append(f"{status[0]} {old}")
+        for path in paths:  # renames and copies carry two paths
+            if any(fnmatch.fnmatch(path, pattern) for pattern in CONFIG["protected_paths"]):
+                hits.append(f"{status[0]} {path}")
     return hits
 
 
@@ -57,8 +63,11 @@ def run_checks(worktree):
     """Run the main checkout's gate against the job's worktree, never the branch's copy."""
     start = time.monotonic()
     env = {**os.environ, "FACTORY_PROJECT": str(worktree), "FACTORY_BASE": BASE}
-    res = subprocess.run(["bash", str(CHECKS)], cwd=worktree, env=env,
-                         capture_output=True, text=True)
+    try:
+        res = subprocess.run(["bash", str(CHECKS)], cwd=worktree, env=env,
+                             capture_output=True, text=True, timeout=CHECKS_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        die(f"checks.sh timed out after {CHECKS_TIMEOUT}s")
     return res.returncode, res.stdout + res.stderr, int(time.monotonic() - start)
 
 
